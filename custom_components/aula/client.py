@@ -83,6 +83,340 @@ def presence_template_day(day):
         "selfDeciderEndTime": _hhmm(day.get("selfDeciderEndTime")),
         "isOnVacation": day.get("isOnVacation", False),
     }
+HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4}
+BLOCK_TAGS = {"p", "div", "ul", "ol", "li", "tr", "table"}
+
+
+def _is_bold_title(tag):
+    """True for a short <strong>/<b> that opens its block and is followed by a line break or nothing.
+
+    Teachers' free text (Min Uddannelse) has no real headings, but marks a subject
+    as a bold line ("Dansk", "Historie"), so that is treated as a heading.
+    """
+    if tag.name not in ("strong", "b") or len(tag.get_text(strip=True)) > 60:
+        return False
+    previous = [s for s in tag.previous_siblings if getattr(s, "name", None) or str(s).strip()]
+    following = [s for s in tag.next_siblings if getattr(s, "name", None) or str(s).strip()]
+    return not previous and (not following or getattr(following[0], "name", None) == "br")
+
+
+def _html_tokens(node, bold_headings=False):
+    """Yield ("heading", level, text), ("text", str) and ("break",) tokens for an HTML node."""
+    for child in node.children:
+        name = getattr(child, "name", None)
+        if name is None:
+            if isinstance(child, (Comment, CData, Declaration, Doctype, ProcessingInstruction)):
+                continue
+            yield ("text", str(child))
+        elif name in HEADING_TAGS:
+            yield ("heading", HEADING_TAGS[name], " ".join(child.get_text(" ").split()))
+        elif name == "br":
+            yield ("break",)
+        elif name in ("script", "style"):
+            continue
+        elif bold_headings and _is_bold_title(child):
+            yield ("heading", 4, " ".join(child.get_text(" ").split()))
+        else:
+            if name in BLOCK_TAGS:
+                yield ("break",)
+            if name == "li":
+                yield ("text", "- ")
+            yield from _html_tokens(child, bold_headings)
+            if name in BLOCK_TAGS:
+                yield ("break",)
+
+
+def _clean_lines(buffer):
+    """Collapse whitespace per line and drop empty lines and runs of blank lines."""
+    lines = [" ".join(line.split()) for line in "".join(buffer).split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def ugeplan_to_data(value):
+    """Return an ugeplan HTML string as structured data, or None when there is no plan.
+
+    Every ugeplan source (Min Uddannelse, Meebook, EasyIQ, Docendo) is stored as
+    HTML. This splits it at its headings into sections, so templates and
+    automations can pick e.g. today's plan without parsing HTML:
+
+        {"sections": [{"heading": "Mandag 3/11", "weekday": 0, "text": "..."}]}
+
+    Text before the first heading gets an empty heading. "weekday" (0 = Monday)
+    is only set when the heading starts with a Danish weekday name. Plans without
+    headings (Min Uddannelse free text) are split at short bold lines instead.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    soup = BeautifulSoup(value, "html.parser")
+    sections = []
+    current = {"heading": "", "level": 0, "buffer": []}
+
+    def close():
+        text = _clean_lines(current["buffer"])
+        if text or current["heading"]:
+            section = {"heading": current["heading"], "text": text}
+            first_word = current["heading"].lower().split(" ")[0].strip(".,:")
+            if first_word in DANISH_WEEKDAYS:
+                section["weekday"] = DANISH_WEEKDAYS.index(first_word)
+            sections.append(section)
+
+    # Real headings (Docendo, EasyIQ) win; bold lines only count in plans without any.
+    bold_headings = soup.find(list(HEADING_TAGS)) is None
+    for token in _html_tokens(soup, bold_headings):
+        if token[0] == "heading":
+            close()
+            current = {"heading": token[2], "level": token[1], "buffer": []}
+        elif token[0] == "break":
+            current["buffer"].append("\n")
+        else:
+            current["buffer"].append(token[1])
+    close()
+    if not sections:
+        return None
+    return {"sections": sections}
+
+
+def meebook_ugeplan_data(person, week):
+    """Return one Meebook pupil's plan in the ugeplan_json format, or None without days.
+
+    Meebook delivers the plan structured, one list of items per day, but it is stored
+    as HTML in ugeplan. Splitting that HTML loses which subject an item belongs to, so
+    this builds the sections from Meebook's own data instead. There is one section per
+    item, and a day without items gets one section with empty text:
+
+        {"sections": [{"heading": "mandag 7. dec.", "weekday": 0, "date": "2026-12-07",
+                       "subjects": ["Dansk"], "text": "..."}]}
+
+    "week" is an ISO week such as "2026-W50". "date" is derived from it and the
+    weekday in Meebook's day label. "subjects" is a list that is left out when the
+    item has no subject ("Ingen fag tilknyttet"). Literal "\\n" in the text becomes
+    a newline.
+    """
+    try:
+        year, week_number = week.split("-W")
+        year, week_number = int(year), int(week_number)
+    except (AttributeError, ValueError):
+        return None
+    days = person.get("weekPlan") if isinstance(person, dict) else None
+    sections = []
+    for day in days if isinstance(days, list) else []:
+        if not isinstance(day, dict):
+            continue
+        heading = str(day.get("date") or "").strip()
+        first_word = heading.lower().split(" ")[0].strip(".,:")
+        if first_word not in DANISH_WEEKDAYS:
+            continue
+        weekday = DANISH_WEEKDAYS.index(first_word)
+        base = {
+            "heading": heading,
+            "weekday": weekday,
+            "date": datetime.date.fromisocalendar(year, week_number, weekday + 1).isoformat(),
+        }
+        items = [item for item in day.get("tasks") or [] if isinstance(item, dict)]
+        if not items:
+            sections.append({**base, "text": ""})
+        for item in items:
+            text = item.get("title") if item.get("type") == "assignment" else item.get("content")
+            pill = (item.get("pill") or "").strip()
+            subjects = [] if pill in ("", "Ingen fag tilknyttet") else [name.strip() for name in pill.split(",") if name.strip()]
+            text = (text or "").replace("\r\n", "\n").replace("\\n", "\n").strip()
+            sections.append({**base, **({"subjects": subjects} if subjects else {}), "text": text})
+    return {"sections": sections} if sections else None
+
+
+def _is_easyiq_visible(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
+def _parse_easyiq_dt(dt_str):
+    if not dt_str or not isinstance(dt_str, str):
+        return None
+    clean_str = dt_str.split("+")[0].split("Z")[0].split(".")[0].replace("T", " ").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(clean_str, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def _easyiq_html_to_text(value):
+    clean_html = sanitize_html(value)
+    if not clean_html:
+        return ""
+    soup = BeautifulSoup(clean_html, "html.parser")
+    buf = []
+    for tok in _html_tokens(soup, bold_headings=False):
+        if tok[0] == "heading":
+            buf.extend(["\n", tok[2], "\n"])
+        elif tok[0] == "break":
+            buf.append("\n")
+        else:
+            buf.append(tok[1])
+    return _clean_lines(buf)
+
+
+def _easyiq_plain(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    if "<" in text or "&" in text:
+        return _easyiq_html_to_text(text)
+    return " ".join(text.split())
+
+
+def easyiq_ugeplan_data(events, weekly_letter=None):
+    """Return one EasyIQ pupil's plan in the ugeplan_json format, or None when empty.
+
+    Builds structured sections directly from EasyIQ SkolePortal events and places
+    "Generelt om ugen" (when visible and non-empty) in a top-level ``general_note``
+    field instead of inside ``sections``.
+    """
+    general_note = None
+    if isinstance(weekly_letter, dict):
+        _, general_note = parse_easyiq_weekly_letter(weekly_letter)
+    elif isinstance(weekly_letter, str):
+        general_note = _easyiq_html_to_text(weekly_letter) or None
+
+    if isinstance(events, dict):
+        raw_list = (
+            events.get("Events")
+            or events.get("events")
+            or events.get("data")
+            or events.get("items")
+            or events.get("WeekPlan")
+            or []
+        )
+    elif isinstance(events, list):
+        raw_list = events
+    else:
+        raw_list = []
+
+    notice_sections = []
+    day_items = []
+
+    for item in raw_list:
+        if not isinstance(item, dict) or not _is_easyiq_visible(item.get("IsVisible", True)):
+            continue
+        course = _easyiq_plain(item.get("CoursesDisplay") or "")
+        raw_title = _easyiq_plain(
+            item.get("Title")
+            or item.get("title")
+            or item.get("subject")
+            or item.get("Subject")
+            or item.get("name")
+            or item.get("Name")
+            or ""
+        )
+        raw_desc = (
+            item.get("Description")
+            or item.get("description")
+            or item.get("text")
+            or item.get("Text")
+            or item.get("content")
+            or item.get("Content")
+            or ""
+        )
+        if not isinstance(raw_desc, str):
+            raw_desc = ""
+        raw_desc = raw_desc.strip()
+        desc_text = _easyiq_html_to_text(raw_desc)
+        is_notice = not course
+        extracted_title = _easyiq_plain(
+            extract_ugeplan_notice_title(raw_desc) if is_notice else extract_ugeplan_title(raw_desc)
+        )
+        title = raw_title or extracted_title or course
+        owner = _easyiq_plain(
+            item.get("OwnerName")
+            or item.get("ownername")
+            or item.get("ownerName")
+            or item.get("teacher")
+            or item.get("Teacher")
+            or ""
+        )
+        start_dt = _parse_easyiq_dt(
+            item.get("StartTime")
+            or item.get("start")
+            or item.get("Start")
+            or item.get("startDate")
+            or item.get("startDateTime")
+        )
+        end_dt = _parse_easyiq_dt(
+            item.get("EndTime")
+            or item.get("end")
+            or item.get("End")
+            or item.get("endDate")
+            or item.get("endDateTime")
+        )
+        is_all_day = is_ugeplan_all_day(item.get("IsAllDay"))
+
+        if start_dt and not is_notice:
+            weekday = start_dt.weekday()
+            heading = f"{DANISH_WEEKDAYS[weekday].capitalize()} {start_dt.strftime('%d/%m')}"
+            subjects = [s.strip() for s in course.split(",") if s.strip()]
+            has_time = not is_all_day and (
+                start_dt.hour != 0
+                or start_dt.minute != 0
+                or (end_dt is not None and (end_dt.hour != 0 or end_dt.minute != 0))
+            )
+            if has_time:
+                time_str = (
+                    f"{start_dt.strftime('%H:%M')}-{end_dt.strftime('%H:%M')}"
+                    if end_dt
+                    else start_dt.strftime("%H:%M")
+                )
+            else:
+                time_str = ""
+
+            lines = []
+            header = f"{time_str} {title or owner}".strip()
+            if header:
+                lines.append(header)
+            if owner and title and owner != title:
+                lines.append(owner)
+            if desc_text and desc_text != title:
+                lines.append(desc_text)
+
+            section = {
+                "heading": heading,
+                "weekday": weekday,
+                "date": start_dt.date().isoformat(),
+                **({"subjects": subjects} if subjects else {}),
+                "text": "\n".join(lines),
+            }
+            day_items.append(((start_dt, end_dt or start_dt), section))
+        elif raw_title or desc_text:
+            notice_title = title or "Ugeplan"
+            lines = []
+            if notice_title and owner and owner != notice_title:
+                lines.append(f"{notice_title} ({owner})")
+            elif notice_title or owner:
+                lines.append(notice_title or owner)
+            if desc_text and desc_text != notice_title:
+                lines.append(desc_text)
+
+            notice = {
+                "heading": "Vigtig information",
+                **({"date": start_dt.date().isoformat()} if start_dt else {}),
+                "text": "\n".join(lines),
+            }
+            notice_sections.append(notice)
+
+    sections = notice_sections + [sec for _, sec in sorted(day_items, key=lambda x: x[0])]
+    if not sections and not general_note:
+        return None
+    result = {}
+    if general_note:
+        result["general_note"] = general_note
+    result["sections"] = sections
+    return result
+
 
 def decode_mu_deeplink(url):
     """Return the MinUddannelse page URL embedded in an opgave "url" field.
@@ -485,6 +819,10 @@ class Client:
     presence = {}
     ugep_attr = {}
     ugepnext_attr = {}
+    ugep_meebook_attr = {}
+    ugepnext_meebook_attr = {}
+    ugep_easyiq_attr = {}
+    ugepnext_easyiq_attr = {}
     ugep_events = {}
     mu_opgaver_attr = {}
     mu_opgaver_next_attr = {}
@@ -742,6 +1080,8 @@ class Client:
                     stage,
                     type(err).__name__,
                 )
+        self.ugep_easyiq_attr = {}
+        self.ugepnext_easyiq_attr = {}
 
     def _get_access_token_param(self):
         if self._tokens and "access_token" in self._tokens:
@@ -2069,6 +2409,7 @@ class Client:
                         events_list = []
                         weekly_letter_html = None
                         weekly_letter_text = None
+                        weekly_letter_payload = None
                         skoleportal_success = False
                         skoleportal_auth_response = False
 
@@ -2174,7 +2515,8 @@ class Client:
                                         timeout=10,
                                     )
                                     if letter_resp.status_code == 200:
-                                        weekly_letter_html, weekly_letter_text = parse_easyiq_weekly_letter(letter_resp.json())
+                                        weekly_letter_payload = letter_resp.json()
+                                        weekly_letter_html, weekly_letter_text = parse_easyiq_weekly_letter(weekly_letter_payload)
                                     else:
                                         _LOGGER.debug("EasyIQ weekly letter returned %s for %s", letter_resp.status_code, first_name)
                                 except Exception as letter_e:
@@ -2257,10 +2599,13 @@ class Client:
                                             if clean_desc:
                                                 _ugep += f"{clean_desc}<br>"
 
+                            easyiq_data = easyiq_ugeplan_data(events_list, weekly_letter_payload)
                             if thisnext == "this":
                                 self.ugep_attr[first_name] = _ugep
+                                self.ugep_easyiq_attr[first_name] = easyiq_data
                             elif thisnext == "next":
                                 self.ugepnext_attr[first_name] = _ugep
+                                self.ugepnext_easyiq_attr[first_name] = easyiq_data
 
                             if first_name not in self.ugep_events or thisnext == "this":
                                 self.ugep_events[first_name] = []
@@ -2667,8 +3012,10 @@ class Client:
                                 name = person["name"]
                             if thisnext == "this":
                                 self.ugep_attr[name] = ugep
+                                self.ugep_meebook_attr[name] = meebook_ugeplan_data(person, week)
                             elif thisnext == "next":
                                 self.ugepnext_attr[name] = ugep
+                                self.ugepnext_meebook_attr[name] = meebook_ugeplan_data(person, week)
 
             now = datetime.datetime.now() + datetime.timedelta(weeks=1)
             thisweek = datetime.datetime.now().strftime("%G-W%V")
