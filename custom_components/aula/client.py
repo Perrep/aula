@@ -11,6 +11,7 @@ import html
 import uuid
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, ProcessingInstruction
 import json, re
+from .meebook import store_meebook_week
 from .const import (
     PRESENCE_TEMPLATE_DAYS,
     API,
@@ -486,6 +487,10 @@ class Client:
     ugep_attr = {}
     ugepnext_attr = {}
     ugep_events = {}
+    # Fork (Perrep/aula): structured Meebook weekplan, see meebook.py
+    ugep_data_attr = {}
+    ugepnext_data_attr = {}
+    ugep_data_week = {}
     mu_opgaver_attr = {}
     mu_opgaver_next_attr = {}
     skolemad_attr = {}
@@ -2669,6 +2674,8 @@ class Client:
                                 self.ugep_attr[name] = ugep
                             elif thisnext == "next":
                                 self.ugepnext_attr[name] = ugep
+                            # Fork (Perrep/aula): keep the structure too
+                            store_meebook_week(self, name, person, week, thisnext)
 
             now = datetime.datetime.now() + datetime.timedelta(weeks=1)
             thisweek = datetime.datetime.now().strftime("%G-W%V")

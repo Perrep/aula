@@ -19,6 +19,7 @@ import homeassistant.helpers.config_validation as cv
 
 _LOGGER = logging.getLogger(__name__)
 
+from .ugeplan_sensor import AulaUgeplanDataSensor
 from .const import (
     CONF_UGEPLAN,
     CONF_MU_OPGAVER,
@@ -109,6 +110,9 @@ async def async_setup_entry(
         mu_opgaver = True
     else:
         mu_opgaver = False
+    # Fork (Perrep/aula): extra "Ugeplan data" sensor per child, see ugeplan_sensor.py
+    if ugeplan:
+        entities += [AulaUgeplanDataSensor(hass, coordinator, c) for c in client._children]
     async_add_entities(entities, update_before_add=True)
 
     def custom_api_call_service(call: ServiceCall) -> ServiceResponse:
